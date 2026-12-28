@@ -6,7 +6,7 @@ NeoRecall is an AI-powered Telegram bot that helps members of general-purpose gr
 
 ## Status
 
-**Phase 0 — Foundation (Task 0.2 complete)**  
+**Phase 0 — Foundation (Task 0.3 complete)**  
 See [docs/SRS.md](docs/SRS.md) for full requirements, MVP scope, architecture, and development phases.
 
 ## Project Structure
@@ -19,10 +19,12 @@ See [docs/SRS.md](docs/SRS.md) for full requirements, MVP scope, architecture, a
 │   └── neorecall/
 │       ├── core/
 │       │   ├── __init__.py
-│       │   └── config.py
+│       │   ├── config.py
+│       │   └── logging.py
 │       └── __init__.py
 ├── tests/
 │   ├── test_config.py
+│   ├── test_logging.py
 │   └── test_package.py
 ├── .env.example
 ├── .gitignore
@@ -73,6 +75,24 @@ Copy-Item .env.example .env
 ```
 
 Never commit `.env` or real secrets. All secrets are validated via `Pydantic Settings` (`neorecall.core.config.Settings`) and wrapped in `SecretStr`.
+
+## Logging
+
+NeoRecall uses Python's standard `logging` module configured through `neorecall.core.logging.configure_logging()`:
+
+- Log verbosity is controlled by `LOG_LEVEL` (default: `INFO`).
+- `development` and `test` emit human-readable pipe-delimited structured logs to `stderr`.
+- `staging` and `production` emit single-line JSON logs (JSONL) suitable for log aggregators.
+- Configured secrets (Telegram bot token, database URL/password) plus common credential/token patterns are automatically redacted from messages, `extra` fields, and tracebacks.
+
+```python
+import logging
+from neorecall.core import configure_logging
+
+configure_logging()
+logger = logging.getLogger(__name__)
+logger.info("Bot started", extra={"app_env": "development"})
+```
 
 ## Checks
 
