@@ -6,7 +6,7 @@ NeoRecall is an AI-powered Telegram bot that helps members of general-purpose gr
 
 ## Status
 
-**Phase 0 — Foundation (Task 0.3 complete)**  
+**Phase 0 — Foundation (Task 0.4 complete)**  
 See [docs/SRS.md](docs/SRS.md) for full requirements, MVP scope, architecture, and development phases.
 
 ## Project Structure
@@ -28,6 +28,7 @@ See [docs/SRS.md](docs/SRS.md) for full requirements, MVP scope, architecture, a
 │   └── test_package.py
 ├── .env.example
 ├── .gitignore
+├── compose.yaml
 ├── pyproject.toml
 └── README.md
 ```
@@ -93,6 +94,26 @@ configure_logging()
 logger = logging.getLogger(__name__)
 logger.info("Bot started", extra={"app_env": "development"})
 ```
+
+## Database (Docker Compose)
+
+Make sure `.env` exists with `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, and a matching `DATABASE_URL` (using the `postgresql+asyncpg` scheme).
+
+```powershell
+# Start PostgreSQL in the background
+docker compose up -d
+
+# Check container status and health
+docker compose ps
+
+# View PostgreSQL logs
+docker compose logs -f postgres
+
+# Stop PostgreSQL (keeps data volume)
+docker compose down
+```
+
+PostgreSQL is bound only to `127.0.0.1` (default port `5432`, overridable via `POSTGRES_PORT`) and persists data in the named volume `postgres_data`.
 
 ## Checks
 
