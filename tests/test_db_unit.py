@@ -75,7 +75,9 @@ def test_telegram_ids_use_bigint_and_timestamps_are_timezone_aware() -> None:
     assert isinstance(tables["users"].c.telegram_user_id.type, BigInteger)
     assert isinstance(tables["groups"].c.telegram_chat_id.type, BigInteger)
     assert isinstance(tables["messages"].c.telegram_message_id.type, BigInteger)
+    assert isinstance(tables["messages"].c.reply_to_message_id.type, BigInteger)
     assert isinstance(tables["messages"].c.telegram_thread_id.type, BigInteger)
+    assert "entities" in tables["messages"].c
 
     timestamp_columns = [
         tables["users"].c.created_at,

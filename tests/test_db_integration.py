@@ -4,12 +4,19 @@ import subprocess
 import sys
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
+from aiogram import Bot
+from aiogram.enums import ChatType
+from aiogram.types import Chat, MessageEntity, Update
+from aiogram.types import Message as TelegramMessage
+from aiogram.types import User as TelegramUser
 from sqlalchemy import inspect, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from neorecall.bot import create_dispatcher
 from neorecall.core.config import get_settings
 from neorecall.db import Database
 from neorecall.models import Group, GroupMembership, Message, User
@@ -18,6 +25,13 @@ from neorecall.repositories import (
     GroupRepository,
     MessageRepository,
     UserRepository,
+)
+from neorecall.services import (
+    IncomingEditedMessageData,
+    IncomingGroup,
+    IncomingMessageData,
+    IncomingSender,
+    MessageIngestionService,
 )
 
 pytestmark = pytest.mark.integration
@@ -332,3 +346,157 @@ async def test_alembic_downgrade_and_upgrade_round_trip(db: Database) -> None:
     async with db.engine.connect() as conn:
         tables_after_up = set(await conn.run_sync(lambda sc: inspect(sc).get_table_names()))
     assert {"users", "groups", "group_memberships", "messages"} <= tables_after_up
+
+
+async def test_ingestion_service_and_aiogram_pipeline_round_trip(db: Database) -> None:
+    """Test real aiogram Update -> handler -> service -> PostgreSQL flow."""
+    service = MessageIngestionService(db)
+    dp = create_dispatcher(service)
+    fake_bot = AsyncMock(spec=Bot)
+
+    tg_chat_id = -100_777_666_555
+    tg_user_id = 7_777_666_555
+    sent_at = datetime(2026, 12, 29, 11, 0, tzinfo=UTC)
+    edited_at = sent_at + timedelta(minutes=3)
+
+    # 1. Clean up any leftover data before and after so DB remains tidy.
+    async def _cleanup() -> None:
+        async with db.session() as session:
+            group = await GroupRepository(session).get_by_telegram_chat_id(tg_chat_id)
+            if group is not None:
+                await session.delete(group)
+            user = await UserRepository(session).get_by_telegram_id(tg_user_id)
+            if user is not None:
+                await session.delete(user)
+
+    await _cleanup()
+    try:
+        # Feed a real aiogram Update with reply_to, forum thread, and mention entities.
+        chat = Chat(id=tg_chat_id, type=ChatType.SUPERGROUP, title="Integration Group")
+        sender = TelegramUser(
+            id=tg_user_id,
+            is_bot=False,
+            first_name="Nima",
+            last_name="Dev",
+            username="nimadev",
+        )
+        reply_target = TelegramMessage(message_id=10, date=sent_at, chat=chat, text="earlier")
+        incoming = TelegramMessage(
+            message_id=11,
+            date=sent_at,
+            chat=chat,
+            from_user=sender,
+            text="@alice please review",
+            entities=[MessageEntity(type="mention", offset=0, length=6)],
+            reply_to_message=reply_target,
+            message_thread_id=42,
+        )
+        await dp.feed_update(fake_bot, Update(update_id=1, message=incoming))
+
+        # Re-delivering the exact same update must be idempotent (no duplicate row).
+        await dp.feed_update(fake_bot, Update(update_id=2, message=incoming))
+
+        status = await service.get_group_status(tg_chat_id)
+        assert status.group_known is True
+        assert status.message_count == 1
+        assert status.oldest_sent_at == sent_at
+        assert status.newest_sent_at == sent_at
+
+        # Feed an edited_message update for message 11.
+        edited = TelegramMessage(
+            message_id=11,
+            date=sent_at,
+            edit_date=int(edited_at.timestamp()),
+            chat=chat,
+            from_user=sender,
+            text="@alice please review urgently",
+            entities=[MessageEntity(type="mention", offset=0, length=6)],
+            reply_to_message=reply_target,
+            message_thread_id=42,
+        )
+        await dp.feed_update(fake_bot, Update(update_id=3, edited_message=edited))
+
+        async with db.session() as session:
+            group = await GroupRepository(session).get_by_telegram_chat_id(tg_chat_id)
+            assert group is not None
+            stored = await MessageRepository(session).get_by_telegram_id(group.id, 11)
+            assert stored is not None
+            assert stored.text == "@alice please review urgently"
+            assert stored.sent_at == sent_at
+            assert stored.edited_at == edited_at
+            assert stored.reply_to_message_id == 10
+            assert stored.telegram_thread_id == 42
+            assert stored.entities == [{"type": "mention", "offset": 0, "length": 6}]
+
+        # Stale out-of-order edit must not overwrite newer edit.
+        stale = await service.apply_message_edit(
+            IncomingEditedMessageData(
+                group=IncomingGroup(telegram_chat_id=tg_chat_id, title="Integration Group"),
+                telegram_message_id=11,
+                text="stale text",
+                edited_at=sent_at + timedelta(minutes=1),
+            )
+        )
+        assert stale.outcome == "stale"
+
+        # Editing an unknown message returns not_found and creates no row.
+        missing = await service.apply_message_edit(
+            IncomingEditedMessageData(
+                group=IncomingGroup(telegram_chat_id=tg_chat_id, title="Integration Group"),
+                telegram_message_id=999,
+                text="ghost edit",
+                edited_at=edited_at,
+            )
+        )
+        assert missing.outcome == "not_found"
+        assert (await service.get_group_status(tg_chat_id)).message_count == 1
+
+        # Sending /catchup command must NOT create a message or overwrite last_activity_at.
+        catchup_msg = TelegramMessage(
+            message_id=12,
+            date=sent_at + timedelta(hours=1),
+            chat=chat,
+            from_user=sender,
+            text="/catchup",
+            entities=[MessageEntity(type="bot_command", offset=0, length=8)],
+        )
+        await dp.feed_update(fake_bot, Update(update_id=4, message=catchup_msg))
+        assert (await service.get_group_status(tg_chat_id)).message_count == 1
+
+        async with db.session() as session:
+            group = await GroupRepository(session).get_by_telegram_chat_id(tg_chat_id)
+            user = await UserRepository(session).get_by_telegram_id(tg_user_id)
+            assert group is not None and user is not None
+            last_act = await GroupMembershipRepository(session).get_last_activity(group.id, user.id)
+            assert last_act == sent_at
+
+        # Direct service ingest with anonymous sender works cleanly too.
+        anon = await service.ingest_message(
+            IncomingMessageData(
+                group=IncomingGroup(telegram_chat_id=tg_chat_id, title="Integration Group"),
+                sender=None,
+                telegram_message_id=13,
+                text="Anonymous announcement",
+                sent_at=sent_at + timedelta(minutes=5),
+            )
+        )
+        assert anon.created is True
+        assert (await service.get_group_status(tg_chat_id)).message_count == 2
+
+        # Unused dataclass check via explicit sender path:
+        dup = await service.ingest_message(
+            IncomingMessageData(
+                group=IncomingGroup(telegram_chat_id=tg_chat_id, title="Integration Group"),
+                sender=IncomingSender(
+                    telegram_user_id=tg_user_id,
+                    display_name="Nima Dev",
+                    username="nimadev",
+                ),
+                telegram_message_id=11,
+                text="duplicate ignored",
+                sent_at=sent_at,
+            )
+        )
+        assert dup.created is False
+    finally:
+        await _cleanup()
