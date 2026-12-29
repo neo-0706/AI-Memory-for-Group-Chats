@@ -143,6 +143,25 @@ def test_secrets_are_redacted_in_messages_extras_and_tracebacks() -> None:
     assert payload["nested"]["dsn"] == REDACTED
 
 
+def test_llm_api_key_is_redacted_in_logs() -> None:
+    llm_key = "sk-test-llm-secret-value-999"
+    settings = Settings(
+        _env_file=None,
+        app_env="production",
+        log_level="INFO",
+        telegram_bot_token=TEST_TOKEN,
+        database_url=TEST_DB_URL,
+        llm_api_key=llm_key,
+    )
+    stream = io.StringIO()
+    configure_logging(settings, stream=stream)
+    logging.getLogger("neorecall.test.llm").error("Provider rejected key %s", llm_key)
+
+    output = stream.getvalue()
+    assert llm_key not in output
+    assert REDACTED in output
+
+
 def test_short_password_does_not_corrupt_ordinary_log_text() -> None:
     short_db_url = "postgresql+asyncpg://user:p@localhost:5432/neorecall"
     settings = Settings(

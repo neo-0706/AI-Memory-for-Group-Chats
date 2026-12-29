@@ -43,6 +43,11 @@ def _extract_secrets(settings: Settings) -> tuple[str, ...]:
     if len(token) >= _MIN_LITERAL_SECRET_LEN:
         candidates.add(token)
 
+    if settings.llm_api_key is not None:
+        llm_key = settings.llm_api_key.get_secret_value()
+        if len(llm_key) >= _MIN_LITERAL_SECRET_LEN:
+            candidates.add(llm_key)
+
     db_url = settings.database_url.get_secret_value()
     if len(db_url) >= _MIN_LITERAL_SECRET_LEN:
         candidates.add(db_url)

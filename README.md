@@ -6,16 +6,17 @@ NeoRecall is an AI-powered Telegram bot that helps members of general-purpose gr
 
 ## Status
 
-**Phase 1 — Telegram Message Collection (Milestone 1.0 complete)**  
+**Phase 2–3 — Catch-up Engine & AI Summarization (Milestone 1.1 complete)**  
 See [docs/SRS.md](docs/SRS.md) for full requirements, MVP scope, architecture, and development phases.
 
-## Message Flow
+## Message & Catch-up Flow
 
 ```text
-Telegram Update → aiogram Handler → MessageIngestionService → Repositories / SQLAlchemy → PostgreSQL
+Collection: Telegram Update → aiogram Handler → MessageIngestionService → Repositories → PostgreSQL
+Catch-up:   /catchup → CatchupService → PostgreSQL + Explicit Mention Scan → Chunking → LLMProvider → Telegram
 ```
 
-Commands are registered ahead of group message ingestion so `/start`, `/help`, `/status`, and `/catchup` are never persisted as chat messages and never overwrite a user's `last_activity_at` timestamp.
+Commands are registered ahead of group message ingestion so `/start`, `/help`, `/status`, and `/catchup` are never persisted as chat messages and never overwrite a user's `last_activity_at` timestamp. A user's `last_catchup_at` timestamp advances **only after** the summary is generated and every Telegram chunk is delivered.
 
 ## Project Structure
 
@@ -26,11 +27,20 @@ Commands are registered ahead of group message ingestion so `/start`, `/help`, `
 ├── migrations/
 │   ├── versions/
 │   │   ├── 077bd35b81a2_initial_schema.py
-│   │   └── 3f2c20e4e2e4_add_message_reply_and_entities.py
+│   │   ├── 3f2c20e4e2e4_add_message_reply_and_entities.py
+│   │   └── 21a0c19a9bc0_add_last_catchup_at_to_group_memberships.py
 │   ├── env.py
 │   └── script.py.mako
 ├── src/
 │   └── neorecall/
+│       ├── ai/
+│       │   ├── __init__.py
+│       │   ├── base.py
+│       │   ├── chunking.py
+│       │   ├── openai_compatible.py
+│       │   ├── prompts.py
+│       │   ├── schemas.py
+│       │   └── summarizer.py
 │       ├── bot/
 │       │   ├── handlers/
 │       │   │   ├── __init__.py
@@ -38,7 +48,8 @@ Commands are registered ahead of group message ingestion so `/start`, `/help`, `
 │       │   │   └── messages.py
 │       │   ├── __init__.py
 │       │   ├── app.py
-│       │   └── extractors.py
+│       │   ├── extractors.py
+│       │   └── formatting.py
 │       ├── core/
 │       │   ├── __init__.py
 │       │   ├── config.py
@@ -62,10 +73,13 @@ Commands are registered ahead of group message ingestion so `/start`, `/help`, `
 │       │   └── users.py
 │       ├── services/
 │       │   ├── __init__.py
-│       │   └── ingestion.py
+│       │   ├── catchup.py
+│       │   ├── ingestion.py
+│       │   └── mentions.py
 │       ├── __init__.py
 │       └── __main__.py
 ├── tests/
+│   ├── test_ai_unit.py
 │   ├── test_bot_unit.py
 │   ├── test_config.py
 │   ├── test_db_integration.py
@@ -203,7 +217,36 @@ Stop the bot with `Ctrl+C` (aiogram closes HTTP sessions and SQLAlchemy disposes
 | `/start` | Brief overview, group setup steps, and collection limitations |
 | `/help` | Lists supported commands and their purpose |
 | `/status` | Reports bot health and (inside a group) stored message count and time coverage |
-| `/catchup` | Temporary MVP placeholder confirming collection is active; summaries are not yet implemented |
+| `/catchup` | Generates and delivers a structured AI summary of missed messages since your last successful catch-up in the group |
+
+### AI Provider Configuration (for `/catchup`)
+
+NeoRecall integrates with any **OpenAI-compatible Chat Completions API** behind the replaceable `LLMProvider` protocol (`src/neorecall/ai/base.py`) using `aiohttp`:
+
+```env
+LLM_API_KEY=replace-with-your-api-key
+LLM_BASE_URL=https://api.openai.com/v1
+LLM_MODEL=gpt-4o-mini
+LLM_TIMEOUT_SECONDS=45
+LLM_MAX_CHUNK_CHARS=12000
+LLM_MAX_OUTPUT_TOKENS=1500
+CATCHUP_DEFAULT_LOOKBACK_HOURS=72
+CATCHUP_MAX_MESSAGES=1000
+```
+
+- Leaving `LLM_API_KEY` empty allows message collection to run normally; `/catchup` will reply honestly that AI summarization is not configured yet without advancing catch-up progress.
+- Compatible providers include OpenAI, OpenRouter, Groq, DeepSeek, or local Ollama/LM Studio endpoints by changing `LLM_BASE_URL` and `LLM_MODEL`.
+- **Privacy note:** Group messages are sent to the configured external AI provider only when a user invokes `/catchup`. Never commit API keys to Git.
+
+### Catch-up Progress & First-Use Semantics
+
+- Progress is tracked independently per `(group_id, user_id)` in `group_memberships.last_catchup_at` (separate from `last_activity_at`).
+- **First `/catchup`:** Covers available collected messages from the last `CATCHUP_DEFAULT_LOOKBACK_HOURS` hours (default: `72`) up to the request time.
+- **Subsequent `/catchup`:** Covers messages strictly after `last_catchup_at` up to the request time.
+- **Safe advancement:** `last_catchup_at` advances monotonically (`GREATEST`) **only after** the summary is generated and all Telegram message chunks are delivered. LLM, DB, or Telegram failures never advance progress.
+- **Message cap & chunking:** Long conversations are split on message boundaries into bounded chunks (`LLM_MAX_CHUNK_CHARS`) and merged across stages without silently dropping messages. If more than `CATCHUP_MAX_MESSAGES` exist in the window, the oldest batch is processed and `last_catchup_at` stops at the last analyzed message so the next `/catchup` continues seamlessly.
+- **Explicit mentions:** Detected deterministically from Telegram `entities` (`mention` via UTF-16 offsets and `text_mention` via immutable `user.id`). Replies and plain name occurrences are **not** flagged as explicit mentions.
+- **Delivery:** In this MVP milestone, summaries are sent as plain text in the same group where `/catchup` was requested and automatically split to stay within Telegram's 4096-character limit.
 
 ### Telegram Group Setup, Privacy Mode & Limitations
 
@@ -215,8 +258,8 @@ Stop the bot with `Ctrl+C` (aiogram closes HTTP sessions and SQLAlchemy disposes
 
 ### MVP Progress & Remaining Milestones
 
-- Completed: Phase 0 foundation (skeleton, config, logging, Docker PostgreSQL, async SQLAlchemy + Alembic) and Phase 1 Telegram message collection.
-- Remaining: Phase 2 (catch-up interval selection), Phase 3 (AI summarization behind a replaceable provider interface), Phase 4 (mention context & report quality), Phase 5 (hardening & release), plus GitHub Actions CI.
+- Completed: Phase 0 foundation (skeleton, config, logging, Docker PostgreSQL, async SQLAlchemy + Alembic), Phase 1 Telegram message collection, and Milestone 1.1 catch-up engine with structured AI summarization and explicit mention detection.
+- Remaining: GitHub Actions CI, hardening/rate limiting, deployment instructions, and release checklist (Phase 5).
 
 ## Checks
 

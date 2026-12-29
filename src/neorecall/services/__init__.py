@@ -1,5 +1,6 @@
 """Business-logic service layer."""
 
+from neorecall.services.catchup import CatchupOutcome, CatchupReport, CatchupService
 from neorecall.services.ingestion import (
     EditResult,
     GroupCollectionStatus,
@@ -10,8 +11,12 @@ from neorecall.services.ingestion import (
     IngestionResult,
     MessageIngestionService,
 )
+from neorecall.services.mentions import is_explicit_mention_of_user
 
 __all__ = [
+    "CatchupOutcome",
+    "CatchupReport",
+    "CatchupService",
     "EditResult",
     "GroupCollectionStatus",
     "IncomingEditedMessageData",
@@ -20,4 +25,5 @@ __all__ = [
     "IncomingSender",
     "IngestionResult",
     "MessageIngestionService",
+    "is_explicit_mention_of_user",
 ]

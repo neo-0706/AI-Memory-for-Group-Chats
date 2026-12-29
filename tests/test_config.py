@@ -13,7 +13,15 @@ VALID_DB_URL = "postgresql+asyncpg://neorecall:secret@localhost:5432/neorecall"
 @pytest.fixture(autouse=True)
 def _clean_settings_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Ensure tests run isolated from ambient env vars and cached settings."""
-    for key in ("APP_ENV", "LOG_LEVEL", "TELEGRAM_BOT_TOKEN", "DATABASE_URL"):
+    for key in (
+        "APP_ENV",
+        "LOG_LEVEL",
+        "TELEGRAM_BOT_TOKEN",
+        "DATABASE_URL",
+        "LLM_API_KEY",
+        "LLM_BASE_URL",
+        "LLM_MODEL",
+    ):
         monkeypatch.delenv(key, raising=False)
     get_settings.cache_clear()
     yield
@@ -162,3 +170,28 @@ def test_get_settings_is_cached(monkeypatch: pytest.MonkeyPatch) -> None:
     second = get_settings()
 
     assert first is second
+
+
+def test_llm_settings_defaults_validation_and_secret_masking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", VALID_TOKEN)
+    monkeypatch.setenv("DATABASE_URL", VALID_DB_URL)
+    monkeypatch.setenv("LLM_API_KEY", "   ")
+
+    settings = Settings(_env_file=None)
+    assert settings.llm_api_key is None
+    assert settings.llm_base_url == "https://api.openai.com/v1"
+    assert settings.llm_model == "gpt-4o-mini"
+    assert settings.catchup_default_lookback_hours == 72
+
+    monkeypatch.setenv("LLM_API_KEY", "sk-super-secret-llm-key")
+    monkeypatch.setenv("LLM_BASE_URL", "https://example.com/v1/")
+    configured = Settings(_env_file=None)
+    assert configured.llm_api_key is not None
+    assert configured.llm_base_url == "https://example.com/v1"
+    assert "sk-super-secret-llm-key" not in repr(configured)
+
+    monkeypatch.setenv("LLM_BASE_URL", "ftp://invalid.local")
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)

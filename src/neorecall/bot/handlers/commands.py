@@ -7,10 +7,19 @@ from datetime import UTC, datetime
 
 from aiogram import Router
 from aiogram.enums import ChatType
+from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
 from aiogram.types import Message as TelegramMessage
 
-from neorecall.services import MessageIngestionService
+from neorecall.ai import LLMConfigurationError, LLMProviderError
+from neorecall.bot.extractors import extract_display_name
+from neorecall.bot.formatting import render_catchup_messages
+from neorecall.services import (
+    CatchupService,
+    IncomingGroup,
+    IncomingSender,
+    MessageIngestionService,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +39,7 @@ async def handle_start(message: TelegramMessage) -> None:
         "1. Add NeoRecall to your group.\n"
         "2. Disable Bot Privacy Mode in @BotFather (or grant admin message access) "
         "so it can receive regular group messages.\n"
-        "3. Use /status to check collection coverage and /help to list commands.\n\n"
+        "3. Use /catchup for a summary, /status for coverage, and /help for commands.\n\n"
         "Note: NeoRecall only stores eligible messages received after it joins and "
         "cannot access earlier chat history."
     )
@@ -42,7 +51,7 @@ async def handle_help(message: TelegramMessage) -> None:
         "/start — Overview and group setup instructions\n"
         "/help — List available commands\n"
         "/status — Show bot health and message collection coverage\n"
-        "/catchup — Catch-up report (placeholder; AI summaries are not yet implemented)"
+        "/catchup — Summarize missed messages since your last catch-up in this group"
     )
 
 
@@ -92,13 +101,121 @@ async def handle_status(
     await message.answer("\n".join(coverage_lines))
 
 
-async def handle_catchup(message: TelegramMessage) -> None:
-    await message.answer(
-        "Message collection is active for eligible messages, "
-        "but catch-up summaries are not yet implemented in this MVP milestone.\n\n"
-        "No summary has been generated, and NeoRecall cannot access messages sent "
-        "before collection began."
-    )
+async def _safe_update_notice(
+    progress_msg: TelegramMessage | None, fallback_msg: TelegramMessage, text: str
+) -> None:
+    if progress_msg is not None:
+        try:
+            await progress_msg.edit_text(text)
+            return
+        except TelegramAPIError:
+            pass
+    try:
+        await fallback_msg.answer(text)
+    except TelegramAPIError:
+        logger.warning(
+            "Failed to deliver catch-up notice to Telegram",
+            extra={"chat_id": fallback_msg.chat.id},
+        )
+
+
+async def handle_catchup(
+    message: TelegramMessage,
+    catchup_service: CatchupService,
+) -> None:
+    """Generate and deliver a catch-up summary, advancing progress only after delivery."""
+    if message.chat.type not in _GROUP_TYPES:
+        await message.answer("Run /catchup inside a Telegram group to summarize missed messages.")
+        return
+
+    if message.from_user is None:
+        await message.answer(
+            "NeoRecall cannot track personal catch-up progress for anonymous or channel senders."
+        )
+        return
+
+    chat_id = message.chat.id
+    user = message.from_user
+    if not catchup_service.try_acquire(chat_id, user.id):
+        await message.answer(
+            "A catch-up summary for you is already being prepared. Please wait a moment."
+        )
+        return
+
+    progress_msg: TelegramMessage | None = None
+    requester_name = extract_display_name(user)
+    try:
+        try:
+            progress_msg = await message.answer("Preparing your catch-up summary...")
+        except TelegramAPIError:
+            logger.warning("Failed to send catch-up progress notice", extra={"chat_id": chat_id})
+
+        report = await catchup_service.prepare_catchup(
+            group=IncomingGroup(telegram_chat_id=chat_id, title=message.chat.title),
+            requester=IncomingSender(
+                telegram_user_id=user.id,
+                display_name=requester_name,
+                username=user.username,
+            ),
+        )
+        chunks = render_catchup_messages(report, requester_name=requester_name)
+
+        # Deliver every chunk before advancing last_catchup_at.
+        if progress_msg is not None:
+            await progress_msg.edit_text(chunks[0])
+            for chunk in chunks[1:]:
+                await message.answer(chunk)
+        else:
+            for chunk in chunks:
+                await message.answer(chunk)
+
+        if report.outcome == "ready":
+            await catchup_service.mark_catchup_delivered(report)
+
+        logger.info(
+            "Completed catch-up request",
+            extra={
+                "chat_id": chat_id,
+                "user_id": user.id,
+                "outcome": report.outcome,
+                "message_count": report.message_count,
+                "chunk_count": report.chunk_count,
+            },
+        )
+    except LLMConfigurationError:
+        logger.warning("Catch-up requested while LLM is not configured", extra={"chat_id": chat_id})
+        await _safe_update_notice(
+            progress_msg,
+            message,
+            "AI summarization is not configured yet. Please set LLM_API_KEY and try again. "
+            "Your catch-up progress was not changed.",
+        )
+    except LLMProviderError:
+        logger.exception("LLM provider failed during catch-up", extra={"chat_id": chat_id})
+        await _safe_update_notice(
+            progress_msg,
+            message,
+            "The AI summary provider is temporarily unavailable. Please try again later. "
+            "Your catch-up progress was not changed.",
+        )
+    except TelegramAPIError:
+        logger.exception("Telegram delivery failed during catch-up", extra={"chat_id": chat_id})
+        await _safe_update_notice(
+            progress_msg,
+            message,
+            "NeoRecall could not deliver your full catch-up summary. "
+            "Your catch-up progress was not changed.",
+        )
+    except Exception:
+        logger.exception("Unexpected error during catch-up", extra={"chat_id": chat_id})
+        await _safe_update_notice(
+            progress_msg,
+            message,
+            "NeoRecall could not generate your catch-up summary right now. Please try again later. "
+            "Your catch-up progress was not changed.",
+        )
+    finally:
+        catchup_service.release(chat_id, user.id)
 
 
 def build_commands_router() -> Router:

@@ -7,10 +7,12 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from aiogram.enums import ChatType
+from aiogram.exceptions import TelegramAPIError
 from aiogram.types import Chat, MessageEntity
 from aiogram.types import Message as TelegramMessage
 from aiogram.types import User as TelegramUser
 
+from neorecall.ai import CatchupSummary, LLMConfigurationError, LLMProviderError
 from neorecall.bot import create_dispatcher, run_bot
 from neorecall.bot.extractors import (
     extract_display_name,
@@ -28,7 +30,7 @@ from neorecall.bot.handlers.messages import (
     handle_group_message,
 )
 from neorecall.core.config import Settings
-from neorecall.services import EditResult, GroupCollectionStatus, IngestionResult
+from neorecall.services import CatchupReport, EditResult, GroupCollectionStatus, IngestionResult
 
 NOW = datetime(2026, 12, 29, 10, 0, tzinfo=UTC)
 
@@ -224,11 +226,77 @@ async def test_command_handlers_responses() -> None:
     for cmd in ("/start", "/help", "/status", "/catchup"):
         assert cmd in help_text
 
-    msg.answer.reset_mock()
-    await handle_catchup(msg)  # type: ignore[arg-type]
-    catchup_text = msg.answer.call_args.args[0]
-    assert "not yet implemented" in catchup_text
-    assert "No summary" in catchup_text
+
+async def test_catchup_handler_delivery_progress_and_error_paths() -> None:
+    def _make_catchup_service() -> AsyncMock:
+        svc = AsyncMock()
+        svc.try_acquire = lambda chat_id, user_id: True
+        svc.release = lambda chat_id, user_id: None
+        return svc
+
+    # Private chat rejected.
+    private_msg = _make_answerable_message(chat_type=ChatType.PRIVATE, chat_id=55)
+    private_svc = _make_catchup_service()
+    await handle_catchup(private_msg, private_svc)  # type: ignore[arg-type]
+    assert "inside a Telegram group" in private_msg.answer.call_args.args[0]
+    private_svc.prepare_catchup.assert_not_awaited()
+
+    # Concurrent in-flight request rejected without duplicate LLM work.
+    user = _make_tg_user()
+    msg = _make_answerable_message(from_user=user)
+    busy_svc = _make_catchup_service()
+    busy_svc.try_acquire = lambda chat_id, user_id: False
+    await handle_catchup(msg, busy_svc)  # type: ignore[arg-type]
+    assert "already being prepared" in msg.answer.call_args.args[0]
+    busy_svc.prepare_catchup.assert_not_awaited()
+
+    # Successful delivery edits progress message AND calls mark_catchup_delivered.
+    progress = SimpleNamespace(edit_text=AsyncMock())
+    msg = _make_answerable_message(from_user=user)
+    msg.answer.return_value = progress
+    ok_svc = _make_catchup_service()
+    ready_report = CatchupReport(
+        outcome="ready",
+        group_db_id=1,
+        user_db_id=2,
+        window_start=NOW,
+        window_end=NOW,
+        is_first_catchup=True,
+        message_count=3,
+        chunk_count=1,
+        summary=CatchupSummary(overview="Team aligned on launch."),
+    )
+    ok_svc.prepare_catchup.return_value = ready_report
+    await handle_catchup(msg, ok_svc)  # type: ignore[arg-type]
+    assert "Team aligned on launch." in progress.edit_text.call_args.args[0]
+    ok_svc.mark_catchup_delivered.assert_awaited_once_with(ready_report)
+
+    # LLM failure does NOT advance progress.
+    progress.edit_text.reset_mock()
+    err_svc = _make_catchup_service()
+    err_svc.prepare_catchup.side_effect = LLMProviderError("provider 500 secret")
+    await handle_catchup(msg, err_svc)  # type: ignore[arg-type]
+    assert "temporarily unavailable" in progress.edit_text.call_args.args[0]
+    assert "secret" not in progress.edit_text.call_args.args[0]
+    err_svc.mark_catchup_delivered.assert_not_awaited()
+
+    # Missing LLM configuration gives clear message and does NOT advance progress.
+    progress.edit_text.reset_mock()
+    cfg_svc = _make_catchup_service()
+    cfg_svc.prepare_catchup.side_effect = LLMConfigurationError("LLM_API_KEY missing")
+    await handle_catchup(msg, cfg_svc)  # type: ignore[arg-type]
+    assert "LLM_API_KEY" in progress.edit_text.call_args.args[0]
+    cfg_svc.mark_catchup_delivered.assert_not_awaited()
+
+    # Telegram delivery failure does NOT advance progress.
+    deliv_svc = _make_catchup_service()
+    deliv_svc.prepare_catchup.return_value = ready_report
+    progress.edit_text.side_effect = [
+        TelegramAPIError(method=AsyncMock(), message="network error"),
+        None,
+    ]
+    await handle_catchup(msg, deliv_svc)  # type: ignore[arg-type]
+    deliv_svc.mark_catchup_delivered.assert_not_awaited()
 
 
 async def test_status_command_private_group_and_error_paths() -> None:
@@ -302,7 +370,7 @@ async def test_message_handlers_handle_db_errors_without_logging_content(
 
 
 def test_dispatcher_orders_commands_before_messages_and_resolves_update_types() -> None:
-    dp = create_dispatcher(AsyncMock())
+    dp = create_dispatcher(AsyncMock(), AsyncMock())
     assert [router.name for router in dp.sub_routers] == ["commands", "messages"]
     used = set(dp.resolve_used_update_types())
     assert {"message", "edited_message"} <= used
@@ -317,6 +385,7 @@ async def test_run_bot_initializes_and_disposes_resources_cleanly() -> None:
         database_url="postgresql+asyncpg://neorecall:secret@localhost:5432/neorecall",
     )
     fake_db = AsyncMock()
+    fake_llm = AsyncMock()
     fake_bot = AsyncMock()
     fake_bot.session = AsyncMock()
     fake_dp = AsyncMock()
@@ -325,6 +394,7 @@ async def test_run_bot_initializes_and_disposes_resources_cleanly() -> None:
 
     with (
         patch("neorecall.bot.app.Database.from_settings", return_value=fake_db),
+        patch("neorecall.bot.app.OpenAICompatibleProvider.from_settings", return_value=fake_llm),
         patch("neorecall.bot.app.create_bot", return_value=fake_bot),
         patch("neorecall.bot.app.create_dispatcher", return_value=fake_dp),
         pytest.raises(RuntimeError, match="polling interrupted"),
@@ -333,5 +403,6 @@ async def test_run_bot_initializes_and_disposes_resources_cleanly() -> None:
 
     fake_db.check_connection.assert_awaited_once()
     fake_dp.start_polling.assert_awaited_once()
+    fake_llm.close.assert_awaited_once()
     fake_bot.session.close.assert_awaited_once()
     fake_db.dispose.assert_awaited_once()

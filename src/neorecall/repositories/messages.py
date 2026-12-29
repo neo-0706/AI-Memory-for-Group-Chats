@@ -9,6 +9,7 @@ from typing import Any, Literal
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from neorecall.models.message import Message
 
@@ -136,6 +137,7 @@ class MessageRepository:
         start_inclusive: bool = False,
         end_inclusive: bool = True,
         limit: int | None = None,
+        include_sender: bool = False,
     ) -> list[Message]:
         """Return messages for a group within the given interval, ordered chronologically.
 
@@ -143,6 +145,8 @@ class MessageRepository:
         messages strictly after the user's last recorded activity and up to request time.
         """
         stmt = select(Message).where(Message.group_id == group_id)
+        if include_sender:
+            stmt = stmt.options(selectinload(Message.sender))
 
         if after is not None:
             stmt = stmt.where(

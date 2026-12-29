@@ -16,6 +16,7 @@ from sqlalchemy import inspect, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from neorecall.ai import CatchupSummary, LLMProviderError
 from neorecall.bot import create_dispatcher
 from neorecall.core.config import get_settings
 from neorecall.db import Database
@@ -27,6 +28,8 @@ from neorecall.repositories import (
     UserRepository,
 )
 from neorecall.services import (
+    CatchupReport,
+    CatchupService,
     IncomingEditedMessageData,
     IncomingGroup,
     IncomingMessageData,
@@ -351,7 +354,11 @@ async def test_alembic_downgrade_and_upgrade_round_trip(db: Database) -> None:
 async def test_ingestion_service_and_aiogram_pipeline_round_trip(db: Database) -> None:
     """Test real aiogram Update -> handler -> service -> PostgreSQL flow."""
     service = MessageIngestionService(db)
-    dp = create_dispatcher(service)
+    fake_catchup = AsyncMock()
+    fake_catchup.try_acquire = lambda chat_id, user_id: True
+    fake_catchup.release = lambda chat_id, user_id: None
+    fake_catchup.prepare_catchup.return_value = CatchupReport(outcome="empty")
+    dp = create_dispatcher(service, fake_catchup)
     fake_bot = AsyncMock(spec=Bot)
 
     tg_chat_id = -100_777_666_555
@@ -498,5 +505,162 @@ async def test_ingestion_service_and_aiogram_pipeline_round_trip(db: Database) -
             )
         )
         assert dup.created is False
+    finally:
+        await _cleanup()
+
+
+async def test_catchup_service_progress_boundaries_mentions_and_caps(db: Database) -> None:
+    """Real PostgreSQL integration test for CatchupService with mocked summarizer."""
+    ingestion = MessageIngestionService(db)
+    summarizer = AsyncMock()
+    summarizer.summarize.return_value = (
+        CatchupSummary(overview="Summary text", personal_mentions=[]),
+        1,
+    )
+    catchup = CatchupService(db, summarizer, default_lookback_hours=24, max_messages=2)
+
+    tg_chat_id = -100_888_777_666
+    tg_other_chat_id = -100_888_777_667
+    tg_alice_id = 8_888_000_001
+    tg_bob_id = 8_888_000_002
+    base_time = datetime(2026, 12, 29, 10, 0, tzinfo=UTC)
+
+    async def _cleanup() -> None:
+        async with db.session() as session:
+            groups = GroupRepository(session)
+            users = UserRepository(session)
+            for cid in (tg_chat_id, tg_other_chat_id):
+                grp = await groups.get_by_telegram_chat_id(cid)
+                if grp is not None:
+                    await session.delete(grp)
+            for uid in (tg_alice_id, tg_bob_id):
+                usr = await users.get_by_telegram_id(uid)
+                if usr is not None:
+                    await session.delete(usr)
+
+    await _cleanup()
+    try:
+        alice = IncomingSender(telegram_user_id=tg_alice_id, display_name="Alice", username="alice")
+        bob = IncomingSender(telegram_user_id=tg_bob_id, display_name="Bob", username="bob")
+        group = IncomingGroup(telegram_chat_id=tg_chat_id, title="Catchup Group")
+        other_group = IncomingGroup(telegram_chat_id=tg_other_chat_id, title="Other Group")
+
+        # Message older than 24h lookback must be excluded from first catch-up.
+        await ingestion.ingest_message(
+            IncomingMessageData(
+                group=group,
+                sender=bob,
+                telegram_message_id=1,
+                text="very old message",
+                sent_at=base_time - timedelta(hours=30),
+            )
+        )
+        # Three recent messages: cap=2 means first catch-up takes #2 and #3, next takes #4.
+        await ingestion.ingest_message(
+            IncomingMessageData(
+                group=group,
+                sender=bob,
+                telegram_message_id=2,
+                text="@alice please check msg 2",
+                sent_at=base_time - timedelta(hours=3),
+                entities=[{"type": "mention", "offset": 0, "length": 6}],
+            )
+        )
+        await ingestion.ingest_message(
+            IncomingMessageData(
+                group=group,
+                sender=bob,
+                telegram_message_id=3,
+                text="Alice plain name without mention entity",
+                sent_at=base_time - timedelta(hours=2),
+                reply_to_message_id=2,
+            )
+        )
+        await ingestion.ingest_message(
+            IncomingMessageData(
+                group=group,
+                sender=bob,
+                telegram_message_id=4,
+                text="newest message",
+                sent_at=base_time - timedelta(hours=1),
+            )
+        )
+        # Message in another group must stay strictly isolated.
+        await ingestion.ingest_message(
+            IncomingMessageData(
+                group=other_group,
+                sender=bob,
+                telegram_message_id=1,
+                text="secret from other group",
+                sent_at=base_time - timedelta(minutes=30),
+            )
+        )
+
+        # Concurrency guard blocks duplicate in-flight call for same user/group only.
+        assert catchup.try_acquire(tg_chat_id, tg_alice_id) is True
+        assert catchup.try_acquire(tg_chat_id, tg_alice_id) is False
+        assert catchup.try_acquire(tg_chat_id, tg_bob_id) is True
+        catchup.release(tg_chat_id, tg_alice_id)
+        catchup.release(tg_chat_id, tg_bob_id)
+
+        # prepare_catchup alone does NOT advance last_catchup_at.
+        report1 = await catchup.prepare_catchup(
+            group=group, requester=alice, request_time=base_time
+        )
+        assert report1.outcome == "ready"
+        assert report1.is_first_catchup is True
+        assert report1.truncated_by_message_cap is True
+        assert report1.message_count == 2
+        assert report1.explicit_mention_count == 1
+        passed_msgs = summarizer.summarize.call_args.kwargs["messages"]
+        assert [m.telegram_message_id for m in passed_msgs] == [2, 3]
+        assert passed_msgs[0].is_explicit_mention is True
+        assert passed_msgs[1].is_explicit_mention is False
+
+        async with db.session() as session:
+            grp = await GroupRepository(session).get_by_telegram_chat_id(tg_chat_id)
+            usr = await UserRepository(session).get_by_telegram_id(tg_alice_id)
+            assert grp is not None and usr is not None
+            assert await GroupMembershipRepository(session).get_last_catchup(grp.id, usr.id) is None
+
+        # Delivering report1 advances last_catchup_at to msg #3's sent_at without touching activity.
+        await catchup.mark_catchup_delivered(report1)
+
+        # Second catch-up picks up ONLY msg #4, isolated from other_group.
+        report2 = await catchup.prepare_catchup(
+            group=group, requester=alice, request_time=base_time
+        )
+        assert report2.outcome == "ready"
+        assert report2.is_first_catchup is False
+        assert report2.truncated_by_message_cap is False
+        assert report2.message_count == 1
+        passed_msgs_2 = summarizer.summarize.call_args.kwargs["messages"]
+        assert [m.telegram_message_id for m in passed_msgs_2] == [4]
+
+        await catchup.mark_catchup_delivered(report2)
+
+        # Third catch-up immediately after reports empty.
+        report3 = await catchup.prepare_catchup(
+            group=group, requester=alice, request_time=base_time
+        )
+        assert report3.outcome == "empty"
+
+        # LLM failure leaves Bob's progress unset.
+        summarizer.summarize.side_effect = LLMProviderError("boom")
+        with pytest.raises(LLMProviderError):
+            await catchup.prepare_catchup(group=group, requester=bob, request_time=base_time)
+
+        async with db.session() as session:
+            grp = await GroupRepository(session).get_by_telegram_chat_id(tg_chat_id)
+            bob_row = await UserRepository(session).get_by_telegram_id(tg_bob_id)
+            assert grp is not None and bob_row is not None
+            assert (
+                await GroupMembershipRepository(session).get_last_catchup(grp.id, bob_row.id)
+                is None
+            )
+            # Bob's last_activity_at was NOT modified by /catchup.
+            assert await GroupMembershipRepository(session).get_last_activity(
+                grp.id, bob_row.id
+            ) == base_time - timedelta(hours=1)
     finally:
         await _cleanup()

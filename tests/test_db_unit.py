@@ -86,6 +86,7 @@ def test_telegram_ids_use_bigint_and_timestamps_are_timezone_aware() -> None:
         tables["groups"].c.updated_at,
         tables["group_memberships"].c.joined_at,
         tables["group_memberships"].c.last_activity_at,
+        tables["group_memberships"].c.last_catchup_at,
         tables["group_memberships"].c.created_at,
         tables["group_memberships"].c.updated_at,
         tables["messages"].c.sent_at,

@@ -53,6 +53,11 @@ class GroupMembership(TimestampMixin, Base):
         DateTime(timezone=True),
         nullable=True,
     )
+    # Upper bound of the last successfully generated and delivered /catchup summary.
+    last_catchup_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
 
     user: Mapped[User] = relationship(back_populates="memberships")
     group: Mapped[Group] = relationship(back_populates="memberships")
