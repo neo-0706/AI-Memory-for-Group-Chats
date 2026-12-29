@@ -9,12 +9,16 @@ description = "AI-powered Telegram group catch-up bot"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "alembic>=1.14",
+    "asyncpg>=0.30",
     "pydantic-settings>=2.6",
+    "sqlalchemy[asyncio]>=2.0.36",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
+    "pytest-asyncio>=0.24",
     "ruff>=0.8",
 ]
 
@@ -24,6 +28,11 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "integration: tests requiring a running PostgreSQL database",
+]
 
 [tool.ruff]
 target-version = "py312"
