@@ -6,7 +6,7 @@ import logging
 from datetime import UTC, datetime
 
 from aiogram import Router
-from aiogram.enums import ChatType
+from aiogram.enums import ChatType, ParseMode
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
 from aiogram.types import Message as TelegramMessage
@@ -162,12 +162,12 @@ async def handle_catchup(
 
         # Deliver every chunk before advancing last_catchup_at.
         if progress_msg is not None:
-            await progress_msg.edit_text(chunks[0])
+            await progress_msg.edit_text(chunks[0], parse_mode=ParseMode.HTML)
             for chunk in chunks[1:]:
-                await message.answer(chunk)
+                await message.answer(chunk, parse_mode=ParseMode.HTML)
         else:
             for chunk in chunks:
-                await message.answer(chunk)
+                await message.answer(chunk, parse_mode=ParseMode.HTML)
 
         if report.outcome == "ready":
             await catchup_service.mark_catchup_delivered(report)

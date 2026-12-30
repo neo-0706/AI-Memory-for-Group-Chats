@@ -19,7 +19,11 @@ from neorecall.ai import (
     format_message_line,
 )
 from neorecall.ai.prompts import MERGE_SYSTEM_PROMPT, SUMMARIZE_SYSTEM_PROMPT
-from neorecall.bot.formatting import render_catchup_text, split_telegram_message
+from neorecall.bot.formatting import (
+    render_catchup_html,
+    render_catchup_text,
+    split_telegram_message,
+)
 from neorecall.services import CatchupReport, is_explicit_mention_of_user
 
 NOW = datetime(2026, 12, 29, 12, 0, tzinfo=UTC)
@@ -238,42 +242,113 @@ def test_render_catchup_text_and_split_telegram_message() -> None:
     )
     empty_text = render_catchup_text(empty_report, requester_name="Ali")
     assert "72 hours" in empty_text
-    assert "no eligible messages" in empty_text
+    assert "No eligible messages" in empty_text
+    assert "<b>Group Catch-up</b>" in empty_text
 
+    # Empty repeat catch-up.
+    repeat_empty = CatchupReport(
+        outcome="empty",
+        window_start=NOW,
+        window_end=NOW,
+        is_first_catchup=False,
+    )
+    assert "No new eligible messages" in render_catchup_html(repeat_empty, requester_name="Ali")
+
+    # Populated report with all sections + mentions + leading bullet cleanup + HTML escaping.
+    later = NOW.replace(hour=14, minute=30)
     report = CatchupReport(
         outcome="ready",
         window_start=NOW,
-        window_end=NOW,
+        window_end=later,
         is_first_catchup=True,
         truncated_by_message_cap=True,
         lookback_hours=72,
         message_count=5,
         chunk_count=1,
         summary=CatchupSummary(
-            overview="Short overview.",
-            main_topics=["Deploy"],
+            overview="Short <overview> & summary.",
+            main_topics=["- Deploy", "• Monitoring"],
             important_updates=["v2 released"],
             decisions=["Use Postgres 17"],
             tasks_deadlines_plans=["Ali to test by Friday"],
-            open_questions=["When to freeze?"],
-            personal_mentions=[],
+            open_questions=["   ", "When to freeze?"],
+            personal_mentions=[
+                MentionItem(
+                    mentioned_by="Sara <PM>",
+                    timestamp="2026-12-29 12:15 UTC",
+                    context="Requested deploy review",
+                    expected_from_user="Review PR #12",
+                    response_needed="yes",
+                    source_ref="msg#42",
+                )
+            ],
             notes_and_uncertainty=["Deadline time unspecified"],
         ),
     )
-    rendered = render_catchup_text(report, requester_name="Ali")
+    rendered = render_catchup_html(report, requester_name="Ali & Co <dev>")
+    assert "📌 <b>Group Catch-up</b>" in rendered
+    assert "Period: 2026-12-29, 12:00–14:30 UTC · 5 messages" in rendered
+    assert "Ali &amp; Co &lt;dev&gt;" in rendered
+    assert "Short &lt;overview&gt; &amp; summary." in rendered
     for heading in (
-        "Main Topics",
-        "Important Updates",
-        "Decisions",
-        "Tasks, Deadlines, and Plans",
-        "Open Questions",
-        "Personal Mentions",
-        "Notes & Uncertainty",
+        "<b>Main Topics</b>",
+        "<b>Key Updates</b>",
+        "<b>Decisions</b>",
+        "<b>Tasks &amp; Commitments</b>",
+        "<b>Open Questions</b>",
+        "<b>Your Mentions</b>",
+        "<b>Notes &amp; Uncertainty</b>",
     ):
         assert heading in rendered
-    assert "No explicit mentions of you were found" in rendered
-    assert "message limit reached" in rendered
+    assert "• - Deploy" not in rendered
+    assert "• • Monitoring" not in rendered
+    assert "• Deploy" in rendered
+    assert "• Monitoring" in rendered
+    assert "<b>Sara &lt;PM&gt;</b>" in rendered
+    assert "Action: Review PR #12 (response: yes)" in rendered
+    assert "Message cap reached" in rendered
+    assert "Based on collected messages only." in rendered
 
+    # Empty sections MUST be omitted cleanly.
+    sparse = CatchupReport(
+        outcome="ready",
+        window_start=NOW,
+        window_end=later,
+        is_first_catchup=False,
+        message_count=2,
+        chunk_count=1,
+        summary=CatchupSummary(
+            overview="گفتگو کوتاه درباره زمان جلسه.",
+            main_topics=["هماهنگی جلسه"],
+            important_updates=[],
+            decisions=["   "],
+            tasks_deadlines_plans=[],
+            open_questions=[],
+            personal_mentions=[],
+            notes_and_uncertainty=[],
+        ),
+    )
+    sparse_rendered = render_catchup_html(sparse, requester_name="علی")
+    assert "<b>Main Topics</b>" in sparse_rendered
+    assert "هماهنگی جلسه" in sparse_rendered
+    for omitted in (
+        "Key Updates",
+        "Decisions",
+        "Tasks &amp; Commitments",
+        "Open Questions",
+        "Your Mentions",
+        "Notes &amp; Uncertainty",
+    ):
+        assert omitted not in sparse_rendered
+
+    # Block-aware splitting prefers section boundaries (\n\n).
+    section_a = "<b>Main Topics</b>\n" + "\n".join(f"• Topic {i}" for i in range(10))
+    section_b = "<b>Decisions</b>\n" + "\n".join(f"• Decision {i}" for i in range(10))
+    combined = f"{section_a}\n\n{section_b}"
+    parts = split_telegram_message(combined, max_length=max(len(section_a), len(section_b)) + 5)
+    assert parts == [section_a, section_b]
+
+    # Very long single text still splits safely within limit.
     long_text = "\n".join(f"Line {i} " + ("a" * 50) for i in range(150))
     parts = split_telegram_message(long_text, max_length=1000)
     assert len(parts) > 1

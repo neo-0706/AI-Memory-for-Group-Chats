@@ -46,9 +46,12 @@ instead of guessing.
 8. Preserve names, dates, numbers, and message references (msg#<id>) accurately.
 9. If there is little meaningful activity, return a brief, honest summary and keep empty \
 lists as [].
-10. Write all human-readable text values in the dominant language of the conversation \
+10. Write ALL human-readable text values (including "overview" and every list item) \
+consistently in the single dominant language of the conversation \
 (keep JSON keys and response_needed enum values in English).
-11. Do not assume the group is educational.
+11. Keep each list item concise (one short bullet sentence) without leading bullet \
+characters such as "-", "*", or "•".
+12. Do not assume the group is educational.
 
 {_SCHEMA_DESCRIPTION}
 """.strip()

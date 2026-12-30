@@ -246,7 +246,7 @@ CATCHUP_MAX_MESSAGES=1000
 - **Safe advancement:** `last_catchup_at` advances monotonically (`GREATEST`) **only after** the summary is generated and all Telegram message chunks are delivered. LLM, DB, or Telegram failures never advance progress.
 - **Message cap & chunking:** Long conversations are split on message boundaries into bounded chunks (`LLM_MAX_CHUNK_CHARS`) and merged across stages without silently dropping messages. If more than `CATCHUP_MAX_MESSAGES` exist in the window, the oldest batch is processed and `last_catchup_at` stops at the last analyzed message so the next `/catchup` continues seamlessly.
 - **Explicit mentions:** Detected deterministically from Telegram `entities` (`mention` via UTF-16 offsets and `text_mention` via immutable `user.id`). Replies and plain name occurrences are **not** flagged as explicit mentions.
-- **Delivery:** In this MVP milestone, summaries are sent as plain text in the same group where `/catchup` was requested and automatically split to stay within Telegram's 4096-character limit.
+- **Delivery:** In this MVP milestone, summaries are sent as compact, escaped Telegram HTML (`<b>`/`<i>` headings, empty sections omitted) in the same group where `/catchup` was requested and automatically split on section boundaries to stay within Telegram's 4096-character limit.
 
 ### Telegram Group Setup, Privacy Mode & Limitations
 

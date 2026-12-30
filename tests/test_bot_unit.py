@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from aiogram.enums import ChatType
+from aiogram.enums import ChatType, ParseMode
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import Chat, MessageEntity
 from aiogram.types import Message as TelegramMessage
@@ -269,6 +269,7 @@ async def test_catchup_handler_delivery_progress_and_error_paths() -> None:
     ok_svc.prepare_catchup.return_value = ready_report
     await handle_catchup(msg, ok_svc)  # type: ignore[arg-type]
     assert "Team aligned on launch." in progress.edit_text.call_args.args[0]
+    assert progress.edit_text.call_args.kwargs.get("parse_mode") == ParseMode.HTML
     ok_svc.mark_catchup_delivered.assert_awaited_once_with(ready_report)
 
     # LLM failure does NOT advance progress.
