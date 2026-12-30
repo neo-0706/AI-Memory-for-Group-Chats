@@ -9,6 +9,7 @@ from aiogram import Router
 from aiogram.enums import ChatType, ParseMode
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
+from aiogram.types import BotCommand
 from aiogram.types import Message as TelegramMessage
 
 from neorecall.ai import LLMConfigurationError, LLMProviderError
@@ -24,6 +25,14 @@ from neorecall.services import (
 logger = logging.getLogger(__name__)
 
 _GROUP_TYPES = frozenset({ChatType.GROUP, ChatType.SUPERGROUP})
+
+# Single source of truth for both Telegram's command menu and /help output.
+BOT_COMMANDS: tuple[BotCommand, ...] = (
+    BotCommand(command="start", description="Start NeoRecall and learn how to use it"),
+    BotCommand(command="help", description="Show available commands and usage info"),
+    BotCommand(command="status", description="Show bot status and collection coverage"),
+    BotCommand(command="catchup", description="Summarize missed group messages"),
+)
 
 
 def _format_utc(dt: datetime) -> str:
@@ -46,13 +55,9 @@ async def handle_start(message: TelegramMessage) -> None:
 
 
 async def handle_help(message: TelegramMessage) -> None:
-    await message.answer(
-        "Available NeoRecall commands:\n"
-        "/start — Overview and group setup instructions\n"
-        "/help — List available commands\n"
-        "/status — Show bot health and message collection coverage\n"
-        "/catchup — Summarize missed messages since your last catch-up in this group"
-    )
+    lines = ["Available NeoRecall commands:"]
+    lines.extend(f"/{item.command} — {item.description}" for item in BOT_COMMANDS)
+    await message.answer("\n".join(lines))
 
 
 async def handle_status(

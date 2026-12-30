@@ -6,9 +6,10 @@ import asyncio
 import logging
 
 from aiogram import Bot, Dispatcher
+from aiogram.exceptions import TelegramAPIError
 
 from neorecall.ai import ConversationSummarizer, OpenAICompatibleProvider
-from neorecall.bot.handlers import build_commands_router, build_messages_router
+from neorecall.bot.handlers import BOT_COMMANDS, build_commands_router, build_messages_router
 from neorecall.core import Settings, configure_logging, get_settings
 from neorecall.db import Database
 from neorecall.services import CatchupService, MessageIngestionService
@@ -34,6 +35,21 @@ def create_dispatcher(
     dispatcher.include_router(build_commands_router())
     dispatcher.include_router(build_messages_router())
     return dispatcher
+
+
+async def register_bot_commands(bot: Bot) -> bool:
+    """Register implemented commands in Telegram's native bot command menu."""
+    try:
+        await bot.set_my_commands(list(BOT_COMMANDS))
+    except TelegramAPIError:
+        logger.exception("Failed to register Telegram bot commands")
+        return False
+
+    logger.info(
+        "Registered Telegram bot commands",
+        extra={"command_count": len(BOT_COMMANDS)},
+    )
+    return True
 
 
 async def run_bot(settings: Settings | None = None) -> None:
@@ -62,6 +78,7 @@ async def run_bot(settings: Settings | None = None) -> None:
             max_messages=active_settings.catchup_max_messages,
         )
         dispatcher = create_dispatcher(ingestion_service, catchup_service)
+        await register_bot_commands(bot)
 
         logger.info(
             "Starting NeoRecall Telegram bot polling",

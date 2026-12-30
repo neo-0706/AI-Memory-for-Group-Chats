@@ -13,13 +13,14 @@ from aiogram.types import Message as TelegramMessage
 from aiogram.types import User as TelegramUser
 
 from neorecall.ai import CatchupSummary, LLMConfigurationError, LLMProviderError
-from neorecall.bot import create_dispatcher, run_bot
+from neorecall.bot import create_dispatcher, register_bot_commands, run_bot
 from neorecall.bot.extractors import (
     extract_display_name,
     extract_edited_message,
     extract_incoming_message,
 )
 from neorecall.bot.handlers.commands import (
+    BOT_COMMANDS,
     handle_catchup,
     handle_help,
     handle_start,
@@ -389,6 +390,7 @@ async def test_run_bot_initializes_and_disposes_resources_cleanly() -> None:
     fake_llm = AsyncMock()
     fake_bot = AsyncMock()
     fake_bot.session = AsyncMock()
+    fake_bot.set_my_commands = AsyncMock()
     fake_dp = AsyncMock()
     fake_dp.resolve_used_update_types = lambda: ["message", "edited_message"]
     fake_dp.start_polling.side_effect = RuntimeError("polling interrupted")
@@ -403,7 +405,36 @@ async def test_run_bot_initializes_and_disposes_resources_cleanly() -> None:
         await run_bot(settings)
 
     fake_db.check_connection.assert_awaited_once()
+    fake_bot.set_my_commands.assert_awaited_once_with(list(BOT_COMMANDS))
     fake_dp.start_polling.assert_awaited_once()
     fake_llm.close.assert_awaited_once()
     fake_bot.session.close.assert_awaited_once()
     fake_db.dispose.assert_awaited_once()
+
+
+async def test_bot_commands_definition_and_registration(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    expected = {"start", "help", "status", "catchup"}
+    assert {item.command for item in BOT_COMMANDS} == expected
+    assert len(BOT_COMMANDS) == len(expected)
+    for item in BOT_COMMANDS:
+        assert not item.command.startswith("/")
+        assert item.command == item.command.lower()
+        assert 1 <= len(item.description) <= 256
+
+    bot = AsyncMock()
+    with caplog.at_level(logging.INFO):
+        assert await register_bot_commands(bot) is True
+    bot.set_my_commands.assert_awaited_once_with(list(BOT_COMMANDS))
+    assert "Registered Telegram bot commands" in caplog.text
+
+    caplog.clear()
+    failing_bot = AsyncMock()
+    failing_bot.set_my_commands.side_effect = TelegramAPIError(
+        method=AsyncMock(),
+        message="rate limited",
+    )
+    with caplog.at_level(logging.ERROR):
+        assert await register_bot_commands(failing_bot) is False
+    assert "Failed to register Telegram bot commands" in caplog.text
